@@ -24,17 +24,20 @@ juce::AudioProcessorValueTreeState::ParameterLayout PrismaProcessor::layout()
         add ("f" + n, label + "freq", 20, 20000, freqs[i], 1000);
         add ("g" + n, label + "ganho", -18, 18, 0);
         add ("q" + n, label + "Q", 0.1f, 18, qs[i], 1.5f);
+        add ("sd" + n, label + "supressor", 0, 1, 0);
     }
-    add ("depth", "Profundidade", 0, 1, 0.35f);
     add ("sharp", "Nitidez", 0, 1, 0.44f);
     add ("sel", "Seletividade", 0, 1, 0.5f);
     add ("atk", "Ataque (ms)", 1, 200, 10, 20);
     add ("rel", "Release (ms)", 10, 1000, 120, 150);
     l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "delta", 1 }, "Delta", false));
     l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "auto", 1 }, "Auto gain", false));
+    for (auto id : { "hpslope", "lpslope" })
+        l.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { id, 1 },
+               juce::String (id) == "hpslope" ? "Inclinacao HPF" : "Inclinacao LPF",
+               juce::StringArray { "12 dB/oct", "24 dB/oct", "48 dB/oct" }, 0));
     add ("drive", "Saturacao drive (dB)", 0, 24, 6);
     add ("out", "Saida (dB)", -12, 12, 0);
-    add ("target", "Foco do supressor", 500, 12000, 4500, 3000);
     auto flag = [&l] (const char* id, const char* name, bool def)
     { l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { id, 1 }, name, def)); };
     flag ("power", "Ligado", true);
@@ -58,6 +61,13 @@ PrismaProcessor::PrismaProcessor()
     for (int i = 0; i < kSize; ++i)
         window[(size_t) i] = std::sin (juce::MathConstants<float>::pi * (float) i / (float) kSize);
     licensed = licenca::jaAtivado();
+    auto raw = [this] (const juce::String& id) { return apvts.getRawParameterValue (id); };
+    for (int i = 0; i < kBands; ++i)
+    {
+        const juce::String n (i);
+        bandPrm[i] = { raw ("on" + n), raw ("type" + n), raw ("f" + n), raw ("g" + n), raw ("q" + n), raw ("sd" + n) };
+    }
+    prm = { raw ("hpslope"), raw ("lpslope"), raw ("power"), raw ("supon"), raw ("saton"), raw ("auto"), raw ("delta"), raw ("out"), raw ("drive"), raw ("smix"), raw ("stype"), raw ("mode"), raw ("sharp"), raw ("sel"), raw ("atk"), raw ("rel") };
 }
 
 bool PrismaProcessor::isBusesLayoutSupported (const BusesLayout& b) const
@@ -87,11 +97,34 @@ void PrismaProcessor::updateEq()
 {
     for (int i = 0; i < kBands; ++i)
     {
-        const juce::String n (i);
-        const float target[3] = { value ("f" + n), value ("g" + n), value ("q" + n) };
-        for (int j = 0; j < 3; ++j) smooth[i][j] += 0.2f * (target[j] - smooth[i][j]);
-        const auto co = makeBand ((int) value ("type" + n), getSampleRate(), smooth[i][0], smooth[i][2], smooth[i][1]);
-        for (auto& ch : eq) *ch[i].coefficients = co;
+        const auto& b = bandPrm[i];
+        const float target[3] = { b.f->load(), b.g->load(), b.q->load() };
+        for (int j = 0; j < 3; ++j)
+        {
+            smooth[i][j] += 0.2f * (target[j] - smooth[i][j]);
+            if (std::abs (target[j] - smooth[i][j]) < 0.001f * juce::jmax (1.0f, std::abs (target[j])))
+                smooth[i][j] = target[j];
+        }
+        const bool isCutBand = i == 0 || i == kBands - 1;
+        const int type = (int) b.type->load();
+        const int count = isCutBand && type >= 3 ? 1 << (int) (i == 0 ? prm.hpslope : prm.lpslope)->load() : 1;
+        const float now[5] = { (float) type, smooth[i][0], smooth[i][1], smooth[i][2], (float) count };
+        if (std::equal (now, now + 5, lastEq[i])) continue;
+        std::copy (now, now + 5, lastEq[i]);
+
+        for (int ch = 0; ch < 2; ++ch) // limpa estagios que estavam parados
+            for (int k = juce::jmax (1, stageCount[i]); k < count; ++k)
+                extra[ch][i == 0 ? 0 : 1][k - 1].reset();
+        stageCount[i] = count;
+
+        const int total = isCutBand ? 4 : 1;
+        for (int k = 0; k < total; ++k)
+        {
+            const float q = count > 1 && k < count ? stageQ (count, k, smooth[i][2]) : smooth[i][2];
+            const auto co = makeBand (type, getSampleRate(), smooth[i][0], q, smooth[i][1]);
+            for (int ch = 0; ch < 2; ++ch)
+                *(k == 0 ? eq[ch][i] : extra[ch][i == 0 ? 0 : 1][k - 1]).coefficients = co;
+        }
     }
 }
 
@@ -112,6 +145,7 @@ void PrismaProcessor::prepareToPlay (double sampleRate, int blockSize)
     for (auto& a : inFifo)  a.fill (0.0f);
     for (auto& a : outFifo) a.fill (0.0f);
     smoothedRed.fill (0.0f);
+    satHold = 0;
     pos = hopCount = 0;
     if (state == Running) state = Requested;
     for (int i = 0; i < kBands; ++i)
@@ -119,8 +153,10 @@ void PrismaProcessor::prepareToPlay (double sampleRate, int blockSize)
         const juce::String n (i);
         smooth[i][0] = value ("f" + n); smooth[i][1] = value ("g" + n); smooth[i][2] = value ("q" + n);
     }
+    for (auto& l : lastEq) l[0] = -1.0f; // forca recalculo (taxa pode ter mudado)
     updateEq();
     for (auto& ch : eq) for (auto& f : ch) f.reset();
+    for (auto& ch : extra) for (auto& cut : ch) for (auto& f : cut) f.reset();
     for (auto& f : soloFilter)
     {
         *f.coefficients = juce::dsp::IIR::ArrayCoefficients<float>::makeBandPass (sampleRate, 1000.0f, 1.0f);
@@ -151,9 +187,9 @@ void PrismaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         if (++hopCount == kHop) { hopCount = 0; processFrame (channels); }
     }
 
-    const bool active = licensed && value ("power") > 0.5f;
+    const bool active = licensed && prm.power->load() > 0.5f;
     const int soloBand = active ? solo.load() : -1;
-    const bool delta = active && value ("delta") > 0.5f;
+    const bool delta = active && prm.delta->load() > 0.5f;
     const int total = buffer.getNumSamples();
 
     for (int start = 0; start < total; start += 32)
@@ -175,11 +211,16 @@ void PrismaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         if (! active || delta) continue;
         for (int i = 0; i < kBands; ++i)
         {
-            if (value ("on" + juce::String (i)) < 0.5f) continue;
+            if (bandPrm[i].on->load() < 0.5f) continue;
             for (int ch = 0; ch < channels; ++ch)
             {
                 auto* d = buffer.getWritePointer (ch, start);
                 for (int s = 0; s < len; ++s) d[s] = eq[ch][i].processSample (d[s]);
+                for (int k = 1; k < stageCount[i]; ++k)
+                {
+                    auto& filter = extra[ch][i == 0 ? 0 : 1][k - 1];
+                    for (int s = 0; s < len; ++s) d[s] = filter.processSample (d[s]);
+                }
             }
         }
     }
@@ -187,7 +228,7 @@ void PrismaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
     // Auto gain: iguala o volume medio de saida ao de entrada (limite de 12 dB).
     float target = 1.0f;
-    if (active && ! delta && soloBand < 0 && value ("auto") > 0.5f && total > 0)
+    if (active && ! delta && soloBand < 0 && prm.autoOn->load() > 0.5f && total > 0)
     {
         float out = 0.0f;
         for (int ch = 0; ch < channels; ++ch) out += juce::square (buffer.getRMSLevel (ch, 0, total));
@@ -201,7 +242,7 @@ void PrismaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     }
     buffer.applyGainRamp (0, total, autoGain, target);
     autoGain = target;
-    const float gain = active ? juce::Decibels::decibelsToGain (value ("out")) : 1.0f;
+    const float gain = active ? juce::Decibels::decibelsToGain (prm.out->load()) : 1.0f;
     buffer.applyGainRamp (0, total, outGain, gain);
     outGain = gain;
     outLevel = juce::Decibels::gainToDecibels (buffer.getMagnitude (0, total), -90.0f);
@@ -209,10 +250,20 @@ void PrismaProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
 void PrismaProcessor::saturate (juce::AudioBuffer<float>& buffer, int channels, bool bypass)
 {
-    const int type = (int) value ("stype");
-    const float db = value ("drive");
+    const int type = (int) prm.stype->load();
+    const float db = prm.drive->load();
     // Com a saturacao desligada, o caminho seco mantem a mesma latencia.
-    mixer.setWetMixProportion (bypass || db <= 0.05f || value ("saton") < 0.5f ? 0.0f : value ("smix"));
+    const bool wanted = ! bypass && db > 0.05f && prm.saton->load() > 0.5f;
+    mixer.setWetMixProportion (wanted ? prm.smix->load() : 0.0f);
+    if (wanted)
+    {
+        if (satHold == 0) // voltando do repouso: limpa estados antigos
+        {
+            over->reset();
+            for (int i = 0; i < 2; ++i) dcIn[i] = dcOut[i] = 0.0f;
+        }
+        satHold = (int) (0.2 * getSampleRate());
+    }
     drive.setTargetValue (juce::Decibels::decibelsToGain (db));
     const float dc = 1.0f - juce::MathConstants<float>::twoPi * 10.0f / (float) getSampleRate();
 
@@ -221,30 +272,34 @@ void PrismaProcessor::saturate (juce::AudioBuffer<float>& buffer, int channels, 
     {
         auto block = whole.getSubBlock (start, juce::jmin ((size_t) maxBlock, whole.getNumSamples() - start));
         mixer.pushDrySamples (block);
-        auto up = over->processSamplesUp (block);
-        for (size_t s = 0; s < up.getNumSamples(); ++s)
+        if (satHold > 0)
         {
-            const float g = drive.getNextValue(), makeup = 1.0f / std::sqrt (g);
-            for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
+            auto up = over->processSamplesUp (block);
+            for (size_t s = 0; s < up.getNumSamples(); ++s)
             {
-                auto* d = up.getChannelPointer (ch);
-                const float x = d[s] * g;
-                const float y = type == 0 ? std::tanh (x)
-                              : type == 1 ? std::tanh (x + 0.3f) - std::tanh (0.3f) // assimetrica: harmonicos pares
-                                          : juce::jlimit (-1.0f, 1.0f, x);
-                d[s] = y * makeup;
+                const float g = drive.getNextValue(), makeup = 1.0f / std::sqrt (g);
+                for (size_t ch = 0; ch < up.getNumChannels(); ++ch)
+                {
+                    auto* d = up.getChannelPointer (ch);
+                    const float x = d[s] * g;
+                    const float y = type == 0 ? std::tanh (x)
+                                  : type == 1 ? std::tanh (x + 0.3f) - std::tanh (0.3f) // assimetrica: harmonicos pares
+                                              : juce::jlimit (-1.0f, 1.0f, x);
+                    d[s] = y * makeup;
+                }
             }
-        }
-        over->processSamplesDown (block);
-        for (size_t ch = 0; ch < block.getNumChannels(); ++ch) // remove DC
-        {
-            auto* d = block.getChannelPointer (ch);
-            for (size_t s = 0; s < block.getNumSamples(); ++s)
+            over->processSamplesDown (block);
+            for (size_t ch = 0; ch < block.getNumChannels(); ++ch) // remove DC
             {
-                const float y = d[s] - dcIn[ch] + dc * dcOut[ch];
-                dcIn[ch] = d[s];
-                d[s] = dcOut[ch] = y;
+                auto* d = block.getChannelPointer (ch);
+                for (size_t s = 0; s < block.getNumSamples(); ++s)
+                {
+                    const float y = d[s] - dcIn[ch] + dc * dcOut[ch];
+                    dcIn[ch] = d[s];
+                    d[s] = dcOut[ch] = y;
+                }
             }
+            satHold = juce::jmax (0, satHold - (int) block.getNumSamples());
         }
         mixer.mixWetSamples (block);
     }
@@ -299,23 +354,53 @@ void PrismaProcessor::processFrame (int channels)
         }
     }
 
-    const bool on = licensed && value ("power") > 0.5f && value ("supon") > 0.5f;
-    const int mode = (int) value ("mode");
-    const float amount = mode == 0 ? 0.6f : mode == 1 ? 1.0f : 1.6f, focus = value ("target");
-    const float depth = on ? value ("depth") : 0.0f, sharp = value ("sharp");
-    const float threshold = juce::jmap (value ("sel"), 3.0f, 15.0f);
+    const bool on = licensed && prm.power->load() > 0.5f && prm.supon->load() > 0.5f;
+    const int mode = (int) prm.mode->load();
+    const float amount = mode == 0 ? 0.6f : mode == 1 ? 1.0f : 1.6f;
+    const float sharp = prm.sharp->load();
+    const float threshold = juce::jmap (prm.sel->load(), 3.0f, 15.0f);
     const float width = juce::jmap (sharp, 0.35f, 0.08f); // fração da frequência
     const float frameMs = 1000.0f * kHop / (float) getSampleRate();
-    const float atk = std::exp (-frameMs / value ("atk")), rel = std::exp (-frameMs / value ("rel"));
+    const float atk = std::exp (-frameMs / prm.atk->load()), rel = std::exp (-frameMs / prm.rel->load());
 
-    for (int k = 2; k < kBins; ++k)
+    bool changed = ! juce::exactlyEqual (getSampleRate(), lastRate);
+    float highest = 0.0f;
+    for (int i = 0; i < kBands; ++i)
+    {
+        const auto& b = bandPrm[i];
+        const float amt = on && b.on->load() > 0.5f ? b.sd->load() : 0.0f;
+        const float key[5] = { amt, b.type->load(), b.f->load(), b.q->load(), 0.0f };
+        if (! std::equal (key, key + 5, mapKey[i])) { changed = true; std::copy (key, key + 5, mapKey[i]); }
+        highest = juce::jmax (highest, amt);
+    }
+    if (changed)
+    {
+        lastRate = getSampleRate();
+        depthMap.fill (0.0f);
+        for (int i = 0; i < kBands; ++i)
+        {
+            const float amt = mapKey[i][0], centre = mapKey[i][2];
+            const int type = (int) mapKey[i][1];
+            if (amt <= 0.0f) continue;
+            const float octaves = type == 0 ? juce::jlimit (0.25f, 2.0f, 1.2f / mapKey[i][3]) : 1.5f;
+            for (int k = 2; k < kBins; ++k)
+            {
+                float x = std::log2 ((float) k * (float) lastRate / kSize / centre); // oitavas ate o centro
+                if ((type == 1 && x < 0.0f) || (type == 2 && x > 0.0f)) x = 0.0f;   // shelves cobrem um lado
+                const float w = std::exp (-0.5f * juce::square (x / (type == 1 || type == 2 ? 0.5f : octaves * 0.6f)));
+                depthMap[(size_t) k] = juce::jmax (depthMap[(size_t) k], amt * w);
+            }
+        }
+    }
+
+    for (int k = 2; highest > 0.0f && k < kBins; ++k)
     {
         const int half = juce::jmax (3, (int) ((float) k * width));
         const int lo = juce::jmax (0, k - half), hi = juce::jmin (kBins - 1, k + half);
         const float envelope = (prefix[(size_t) hi + 1] - prefix[(size_t) lo]) / (float) (hi - lo + 1);
         if (db[(size_t) k] > -80.0f)
-            red[(size_t) k] = juce::jlimit (0.0f, 24.0f, (db[(size_t) k] - envelope - threshold) * depth * 2.0f * amount
-                * (0.35f + 0.9f * std::exp (-0.5f * juce::square (std::log2 ((float) k * (float) getSampleRate() / kSize / focus) / 1.5f))));
+            red[(size_t) k] = juce::jlimit (0.0f, 24.0f,
+                (db[(size_t) k] - envelope - threshold) * depthMap[(size_t) k] * 2.5f * amount);
     }
 
     for (int k = 0; k < kBins; ++k)
@@ -328,20 +413,37 @@ void PrismaProcessor::processFrame (int channels)
         reductionDb[(size_t) k] = r;
     }
 
-    const bool delta = licensed && value ("power") > 0.5f && value ("delta") > 0.5f;
-    for (int c = 0; c < channels; ++c)
+    const bool delta = licensed && prm.power->load() > 0.5f && prm.delta->load() > 0.5f;
+    float deepest = 0.0f;
+    for (auto r : smoothedRed) deepest = juce::jmax (deepest, r);
+
+    if (! delta && deepest < 0.01f) // nada a reduzir: copia direta com a mesma janela
     {
-        auto& x = freq[(size_t) c];
+        for (int ch = 0; ch < channels; ++ch)
+            for (int i = 0; i < kSize; ++i)
+            {
+                const auto at = (size_t) ((pos + i) % kSize);
+                outFifo[(size_t) ch][at] += inFifo[(size_t) ch][at] * window[(size_t) i] * window[(size_t) i] * 0.5f;
+            }
+        return;
+    }
+
+    for (int k = 0; k < kBins; ++k) // ganho calculado uma vez para os dois canais
+    {
+        const float g = juce::Decibels::decibelsToGain (-smoothedRed[(size_t) k]);
+        gains[(size_t) k] = delta ? 1.0f - g : g;
+    }
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        auto& x = freq[(size_t) ch];
         for (int k = 0; k < kBins; ++k)
         {
-            float g = juce::Decibels::decibelsToGain (-smoothedRed[(size_t) k]);
-            if (delta) g = 1.0f - g;
-            x[(size_t) (2 * k)] *= g;
-            x[(size_t) (2 * k + 1)] *= g;
+            x[(size_t) (2 * k)] *= gains[(size_t) k];
+            x[(size_t) (2 * k + 1)] *= gains[(size_t) k];
         }
         fft.performRealOnlyInverseTransform (x.data());
         for (int i = 0; i < kSize; ++i)
-            outFifo[(size_t) c][(size_t) ((pos + i) % kSize)] += x[(size_t) i] * window[(size_t) i] * 0.5f;
+            outFifo[(size_t) ch][(size_t) ((pos + i) % kSize)] += x[(size_t) i] * window[(size_t) i] * 0.5f;
     }
 }
 
@@ -413,10 +515,14 @@ void PrismaProcessor::applySuggestions()
     band (3, 0, f[b], mid);
     band (4, 2, 9000, air);
 
-    size_t harsh = peak (1500, 9000);
-    for (size_t i = 0; i < N; ++i) if (f[i] >= 1500 && f[i] < 9000 && res[i] > res[harsh]) harsh = i;
-    setValue ("target", (float) f[harsh]);
-    setValue ("depth", (float) juce::jlimit (0.15, 0.7, 0.2 + 0.05 * res[harsh]));
+    for (int i = 0; i < kBands; ++i) // supressao proporcional ao excesso na regiao de cada banda
+    {
+        const double centre = value ("f" + juce::String (i));
+        double worst = 0.0;
+        for (size_t j = 0; j < N; ++j)
+            if (i > 0 && i < kBands - 1 && std::abs (std::log2 (f[j] / centre)) < 0.7) worst = juce::jmax (worst, res[j]);
+        setValue ("sd" + juce::String (i), (float) juce::jlimit (0.0, 0.7, 0.07 * (worst - 1.0)));
+    }
     setValue ("supon", 1);
     report = "Correcao aplicada.";
     state = Idle;
@@ -437,7 +543,8 @@ void PrismaProcessor::applyPreset (int index)
         setValue ("f" + n, f[i]); setValue ("g" + n, g[i]);
         setValue ("q" + n, i == 2 || i == 3 ? 1.0f : 0.71f);
     }
-    setValue ("depth", pr.sup); setValue ("drive", pr.drive);
+    for (int i = 0; i < kBands; ++i) setValue ("sd" + juce::String (i), i > 0 && i < kBands - 1 ? pr.sup : 0.0f);
+    setValue ("drive", pr.drive);
     setValue ("supon", 1); setValue ("saton", pr.drive > 0 ? 1.0f : 0.0f);
     setValue ("delta", 0); solo = -1;
 }

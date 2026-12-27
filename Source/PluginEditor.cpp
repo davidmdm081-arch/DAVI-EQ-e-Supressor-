@@ -4,8 +4,19 @@ namespace
 {
 constexpr int kW = 1022, kH = 622;
 const float scales[] = { 0.5f, 0.75f, 1.0f, 1.5f };
-const juce::uint32 accents[] = { 0xff38bdf8, 0xffb7791f, 0xffbe3455 };
+struct Palette { const char* name; juce::uint32 back, panel, graph, line, accent; };
+const Palette palettes[] = {
+    { "Azul Noite",    0xff0d1017, 0xff10141d, 0xff080b12, 0xff252b38, 0xff38bdf8 },
+    { "Ouro Studio",   0xff12100c, 0xff1b1811, 0xff0c0a07, 0xff3a3324, 0xffe0a82e },
+    { "Roxo Neon",     0xff110c1a, 0xff191225, 0xff0a0711, 0xff33264a, 0xffc084fc },
+    { "Verde Console", 0xff0a120f, 0xff101c17, 0xff060d0a, 0xff1f3a2e, 0xff34d399 },
+    { "Vinho",         0xff150b0f, 0xff1f1117, 0xff0e070a, 0xff43222e, 0xfffb7185 },
+    { "Grafite",       0xff161616, 0xff202020, 0xff0f0f0f, 0xff383838, 0xffd4d4d4 } };
+constexpr int kPalettes = 6;
 const juce::uint32 bandColour[] = { 0xff10b981, 0xff06b6d4, 0xff8b5cf6, 0xffec4899, 0xfff59e0b, 0xfff43f5e };
+// Conversao entre Q e largura de banda em oitavas (filtro sino).
+double qToOctaves (double q)  { return 2.0 / std::log (2.0) * std::asinh (0.5 / q); }
+double octavesToQ (double bw) { return 0.5 / std::sinh (0.5 * std::log (2.0) * bw); }
 juce::String U (const char* s) { return juce::String::fromUTF8 (s); }
 juce::Font font (float h, bool bold = false) { return juce::Font (juce::FontOptions (h, bold ? juce::Font::bold : juce::Font::plain)); }
 juce::String clockText (int s) { return juce::String (s / 60).paddedLeft ('0', 2) + ":" + juce::String (s % 60).paddedLeft ('0', 2); }
@@ -59,7 +70,14 @@ void PrismaEditor::setScale (float s)
     setSize (juce::roundToInt (kW * s), juce::roundToInt (kH * s));
 }
 
-juce::Colour Panel::accent() const { return juce::Colour (accents[juce::jlimit (0, 2, (int) p.apvts.state.getProperty ("theme", 0))]); }
+juce::Colour Panel::accent() const { return juce::Colour (palettes[juce::jlimit (0, kPalettes - 1, (int) p.apvts.state.getProperty ("theme", 0))].accent); }
+
+void Panel::applyPalette (int i)
+{
+    p.apvts.state.setProperty ("theme", juce::jlimit (0, kPalettes - 1, i), nullptr);
+    for (auto* b : { &delta, &autoGain }) b->setColour (juce::TextButton::buttonOnColourId, accent());
+    repaint();
+}
 
 void Panel::addKnob (const juce::String& id, const juce::String& label, int x, int y, juce::uint32 colour)
 {
@@ -75,9 +93,9 @@ void Panel::addKnob (const juce::String& id, const juce::String& label, int x, i
 juce::String Panel::text (const juce::String& id) const
 {
     const float v = p.value (id);
-    if (id.startsWithChar ('f') || id == "target") return hz (v);
-    if (id.startsWithChar ('q')) return juce::String (v, 1);
-    if (id == "depth" || id == "smix") return juce::String (juce::roundToInt (v * 100)) + "%";
+    if (id.startsWithChar ('f')) return hz (v);
+    if (id.startsWithChar ('q')) return juce::String (qToOctaves (v), 2) + " oct";
+    if (id.startsWith ("sd") || id == "smix") return juce::String (juce::roundToInt (v * 100)) + "%";
     if (id == "drive") return juce::String (juce::roundToInt (v / 24.0f * 100)) + "%";
     if (id == "sharp") return juce::String (v * 5.0f, 1);
     return (v >= 0 ? "+" : "") + juce::String (v, 1) + " dB";
@@ -100,18 +118,43 @@ Panel::Panel (PrismaProcessor& proc, std::function<void (float)> onScale) : p (p
 {
     setLookAndFeel (&look);
 
-    // EQ: ganhos na primeira linha, frequencias e Q na segunda.
-    addKnob ("f0", "1: HPF", 65, 420, bandColour[0]);
-    const char* gainNames[] = { "2: LOW", "3: MID1", "4: MID2", "5: HIGH" };
-    for (int i = 1; i <= 4; ++i) addKnob ("g" + juce::String (i), gainNames[i - 1], 65 + i * 78, 420, bandColour[i]);
-    addKnob ("f5", "6: LPF", 455, 420, bandColour[5]);
-    const char* ids[] = { "f1", "f2", "q2", "f3", "q3", "f4", "out" };
-    const char* names[] = { "LOW HZ", "MID1 HZ", "MID1 Q", "MID2 HZ", "MID2 Q", "HIGH HZ", "OUT" };
-    const juce::uint32 cols[] = { bandColour[1], bandColour[2], bandColour[2], bandColour[3], bandColour[3], bandColour[4], 0xffffffff };
-    for (int i = 0; i < 7; ++i) addKnob (ids[i], names[i], 61 + i * 66, 504, cols[i]);
-    addKnob ("depth", "DEPTH", 564, 460, bandColour[5]);
-    addKnob ("sharp", "SHARP", 635, 460, bandColour[5]);
-    addKnob ("target", "TARGET", 706, 460, bandColour[5]);
+    // EQ: botao duplo por banda (anel = ganho ou corte, miolo = Bandwidth) e frequencia abaixo.
+    const char* top[] = { "1: HPF", "2: LOW", "3: MID1", "4: MID2", "5: HIGH", "6: LPF" };
+    const char* topIds[] = { "f0", "g1", "g2", "g3", "g4", "f5" };
+    for (int i = 0; i < kBands; ++i)
+    {
+        addKnob (topIds[i], top[i], 65 + i * 78, 425, bandColour[i]);
+        knobs.getLast()->size = 58;
+        knobs.getLast()->below = 31;
+        addKnob ("q" + juce::String (i), "BW", 65 + i * 78, 425, 0xffffffff); // por cima do anel
+
+        auto* k = knobs.getLast();
+        k->size = 30;
+        k->inner = true;
+        k->link.reset(); // o botao trabalha em oitavas: girar para a direita alarga
+        k->slider.setDoubleClickReturnValue (false, 0.0);
+        k->slider.setRange (0.1, 4.0, 0.01);
+        k->slider.setSkewFactorFromMidPoint (1.0);
+        const auto id = k->id;
+        k->slider.onDragStart = [this, id, i] { selected = i; p.apvts.getParameter (id)->beginChangeGesture(); };
+        k->slider.onDragEnd   = [this, id] { p.apvts.getParameter (id)->endChangeGesture(); };
+        k->slider.onValueChange = [this, id, &slider = k->slider]
+        {
+            auto* param = p.apvts.getParameter (id);
+            param->setValueNotifyingHost (param->convertTo0to1 ((float) octavesToQ (slider.getValue())));
+        };
+    }
+    const char* freqNames[] = { "LOW HZ", "MID1 HZ", "MID2 HZ", "HIGH HZ" };
+    for (int i = 1; i <= 4; ++i) addKnob ("f" + juce::String (i), freqNames[i - 1], 65 + i * 78, 515, bandColour[i]);
+    addKnob ("out", "OUT", 455, 515, 0xffffffff);
+    for (int j = 2 * kBands; j < knobs.size(); ++j)
+    {
+        knobs[j]->size = 32;
+        knobs[j]->below = 16;
+    }
+    for (int i = 0; i < kBands; ++i) // um supressor por banda (2 linhas de 3)
+        addKnob ("sd" + juce::String (i), "SUP " + juce::String (i + 1), 548 + (i % 3) * 58, i < 3 ? 445 : 515, bandColour[i]);
+    addKnob ("sharp", "SHARP", 722, 445, bandColour[5]);
     addKnob ("drive", "DRIVE", 833, 444, bandColour[4]);
     addKnob ("smix", "MIX", 939, 444, bandColour[4]);
 
@@ -123,6 +166,8 @@ Panel::Panel (PrismaProcessor& proc, std::function<void (float)> onScale) : p (p
     };
     combo (profile, "profile", { U ("Alvo: Equilíbrio Limpo"), "Alvo: Voz em destaque", "Alvo: Mais graves", "Alvo: Mais brilho" });
     combo (mode, "mode", { "Soft", "Medium", "Hard" });
+    combo (hpSlope, "hpslope", { "HPF 12 dB/oct", "HPF 24 dB/oct", "HPF 48 dB/oct" });
+    combo (lpSlope, "lpslope", { "LPF 12 dB/oct", "LPF 24 dB/oct", "LPF 48 dB/oct" });
     combo (satType, "stype", { "Tape (Fita)", U ("Warm Tube (Válvula)"), "Clip" });
 
     for (int i = 0; i < kNumPresets; ++i) preset.addItem (U (kPresets[i].nome), i + 1);
@@ -176,14 +221,25 @@ Panel::Panel (PrismaProcessor& proc, std::function<void (float)> onScale) : p (p
         style (fone[i], bandColour[i]);
         fone[i].onClick = [this, i] { selected = i; p.solo = p.solo == i ? -1 : i; };
     }
-    for (int i = 0; i < 3; ++i)
-    {
-        style (dots[i], accents[i]);
-        dots[i].setButtonText (juce::String::charToString (0x25cf));
-        dots[i].setColour (juce::TextButton::textColourOffId, juce::Colour (accents[i]));
-        dots[i].onClick = [this, i] { p.apvts.state.setProperty ("theme", i, nullptr); repaint(); };
-    }
+    for (int i = 0; i < kPalettes; ++i) palette.addItem (palettes[i].name, i + 1);
+    palette.setSelectedId (juce::jlimit (0, kPalettes - 1, (int) p.apvts.state.getProperty ("theme", 0)) + 1, juce::dontSendNotification);
+    palette.onChange = [this] { applyPalette (palette.getSelectedId() - 1); };
+    addAndMakeVisible (palette);
+    applyPalette (palette.getSelectedId() - 1);
 
+    for (int i = 0; i < kNumSatPresets; ++i) satPreset.addItem (U (kSatPresets[i].nome), i + 1);
+    satPreset.setTextWhenNothingSelected (U ("-- Presets de saturação --"));
+    satPreset.onChange = [this]
+    {
+        const int i = satPreset.getSelectedId() - 1;
+        if (i < 0 || i >= kNumSatPresets) return;
+        const auto& s = kSatPresets[i];
+        p.setValue ("stype", (float) s.tipo);
+        p.setValue ("drive", s.drive);
+        p.setValue ("smix", s.mix);
+        p.setValue ("saton", 1.0f);
+    };
+    addAndMakeVisible (satPreset);
     title.setText ("Ativar DAVI EQ e Supressor", juce::dontSendNotification);
     title.setFont (font (24.0f, true));
     mail.setTextToShowWhenEmpty ("Seu e-mail", juce::Colours::grey);
@@ -199,7 +255,7 @@ Panel::Panel (PrismaProcessor& proc, std::function<void (float)> onScale) : p (p
     for (auto* c : std::initializer_list<juce::Component*> { &title, &mail, &activate, &close, &message })
         activation.addAndMakeVisible (c);
     addChildComponent (activation);
-    startTimerHz (30);
+    startTimerHz (24);
 }
 
 Panel::~Panel() { p.solo = -1; setLookAndFeel (nullptr); }
@@ -207,21 +263,24 @@ Panel::~Panel() { p.solo = -1; setLookAndFeel (nullptr); }
 void Panel::resized()
 {
     preset.setBounds (261, 22, 202, 24);
-    for (int i = 0; i < 3; ++i) dots[i].setBounds (474 + i * 28, 22, 24, 24);
+    palette.setBounds (469, 22, 90, 24);
     email.setBounds (564, 22, 100, 24);
     delta.setBounds (674, 22, 69, 24);
     autoGain.setBounds (751, 22, 71, 24);
     power.setBounds (830, 22, 56, 24);
     for (int i = 0; i < 3; ++i) durations[i].setBounds (153 + i * 40, 303, 38, 22);
+    hpSlope.setBounds (58, 76, 120, 20);
+    lpSlope.setBounds (880, 76, 118, 20);
     profile.setBounds (279, 303, 195, 22);
     start.setBounds (771, 302, 116, 24);
     apply.setBounds (895, 302, 100, 24);
     for (int i = 0; i < 6; ++i) fone[i].setBounds (352 + i * 24, 364, 20, 20);
-    for (auto* k : knobs) k->slider.setBounds (juce::Rectangle<int> (46, 46).withCentre (k->centre));
+    for (auto* k : knobs) k->slider.setBounds (juce::Rectangle<int> (k->size, k->size).withCentre (k->centre));
     supOn.setBounds (712, 364, 30, 18);
-    mode.setBounds (530, 532, 80, 22);
-    supSolo.setBounds (690, 533, 52, 20);
+    mode.setBounds (693, 496, 59, 22);
+    supSolo.setBounds (696, 524, 52, 20);
     satOn.setBounds (962, 364, 32, 18);
+    satPreset.setBounds (780, 390, 213, 22);
     satType.setBounds (780, 528, 213, 26);
     demo.setBounds (237, 587, 180, 20);
     size.setBounds (906, 586, 100, 22);
@@ -298,6 +357,7 @@ void Panel::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDet
 void Panel::paint (juce::Graphics& g)
 {
     const auto dim = juce::Colour (0xff7d869a);
+    const auto& pal = palettes[juce::jlimit (0, kPalettes - 1, (int) p.apvts.state.getProperty ("theme", 0))];
     auto box = [&g] (juce::Rectangle<float> r, juce::uint32 fill, juce::uint32 line)
     {
         g.setColour (juce::Colour (fill)); g.fillRoundedRectangle (r, 9.0f);
@@ -308,14 +368,14 @@ void Panel::paint (juce::Graphics& g)
     {
         g.setColour (c); g.setFont (font (size, bold)); g.drawText (t, x, y, w, h, j);
     };
-    g.fillAll (juce::Colour (0xff0d1017));
+    g.fillAll (juce::Colour (pal.back));
 
     // Cabecalho
     g.setColour (accent()); g.fillRoundedRectangle (16, 18, 32, 32, 8.0f);
     juce::Path wave;
     wave.startNewSubPath (21, 34);
     for (auto pt : std::initializer_list<juce::Point<float>> { { 26, 34 }, { 30, 25 }, { 35, 43 }, { 38, 34 }, { 43, 34 } }) wave.lineTo (pt);
-    g.setColour (juce::Colour (0xff0d1017)); g.strokePath (wave, juce::PathStrokeType (2.0f));
+    g.setColour (juce::Colour (pal.back)); g.strokePath (wave, juce::PathStrokeType (2.0f));
     write ("DAVI EQ", 56, 18, 80, 18, juce::Colours::white, 16, true);
     write ("e Supressor", 130, 18, 120, 18, accent(), 16, true);
     write (U ("Equalizador e supressor • Windows e Mac"), 56, 36, 204, 14, dim, 10, false);
@@ -323,10 +383,10 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (accent());
     g.fillRect (902.0f, 32.0f, juce::jlimit (0.0f, 48.0f, (p.outLevel.load() + 60.0f) * 0.8f), 4.0f);
     write (text ("out"), 952, 22, 52, 24, juce::Colours::white, 10, true);
-    g.setColour (juce::Colour (0xff222734)); g.drawHorizontalLine (61, 16, 1006);
+    g.setColour (juce::Colour (pal.line)); g.drawHorizontalLine (61, 16, 1006);
 
     // Grafico
-    box (graph, 0xff080b12, 0xff252b38);
+    box (graph, pal.graph, pal.line);
     for (float f : { 50.0f, 150.0f, 500.0f, 1000.0f, 3000.0f, 8000.0f, 16000.0f })
     {
         g.setColour (juce::Colour (0xff1c2230)); g.drawVerticalLine ((int) xFor (f), graph.getY(), graph.getBottom());
@@ -342,13 +402,33 @@ void Panel::paint (juce::Graphics& g)
     write ("-18", 23, 255, 30, 12, dim, 10, false);
 
     const double sr = p.getSampleRate() > 0 ? p.getSampleRate() : 48000.0;
-    juce::dsp::IIR::Coefficients<float> coeffs[kBands];
+    int stages[kBands];
     for (int i = 0; i < kBands; ++i)
     {
         const juce::String n (i);
-        coeffs[i] = PrismaProcessor::makeBand ((int) p.value ("type" + n), sr, p.value ("f" + n), p.value ("q" + n), p.value ("g" + n));
+        const int type = (int) p.value ("type" + n);
+        const float q = p.value ("q" + n);
+        stages[i] = p.stagesFor (i, type);
+        for (int k = 0; k < stages[i]; ++k)
+            coeffs[i][k] = PrismaProcessor::makeBand (type, sr, p.value ("f" + n),
+                stages[i] > 1 ? PrismaProcessor::stageQ (stages[i], k, q) : q, p.value ("g" + n));
     }
-    juce::Path spectrum, reduction, curve;
+    const juce::String sel (selected);
+    const int selType = (int) p.value ("type" + sel);
+    const float selQ = p.value ("q" + sel), selF = p.value ("f" + sel);
+    juce::String info = "Banda " + juce::String (selected + 1) + ": ";
+    if (selType == 0) // sino: destaca a faixa afetada
+    {
+        const double half = std::pow (2.0, qToOctaves (selQ) * 0.5);
+        const float left = juce::jmax (graph.getX(), xFor ((float) (selF / half)));
+        const float right = juce::jmin (graph.getRight(), xFor ((float) (selF * half)));
+        g.setColour (juce::Colour (bandColour[selected]).withAlpha (0.14f));
+        g.fillRect (left, graph.getY() + 1, right - left, graph.getHeight() - 2);
+    }
+    info << "Bandwidth " << juce::String (qToOctaves (selQ), 2) << " oct";
+    write (info, 420, 76, 190, 20, juce::Colour (bandColour[selected]), 11, true, juce::Justification::centred);
+
+    spectrum.clear(); reduction.clear(); curve.clear();
     for (int x = 0; x <= (int) graph.getWidth(); x += 2)
     {
         const float f = 20.0f * std::pow (1000.0f, (float) x / graph.getWidth());
@@ -359,7 +439,8 @@ void Panel::paint (juce::Graphics& g)
         double mag = 1.0;
         for (int i = 0; i < kBands; ++i)
             if (p.value ("on" + juce::String (i)) > 0.5f)
-                mag *= coeffs[i].getMagnitudeForFrequency (juce::jmin ((double) f, sr * 0.49), sr);
+                for (int k = 0; k < stages[i]; ++k)
+                    mag *= coeffs[i][k].getMagnitudeForFrequency (juce::jmin ((double) f, sr * 0.49), sr);
         const float cy = yFor (juce::jlimit (-18.0f, 18.0f, (float) juce::Decibels::gainToDecibels (mag)));
         if (x == 0) { spectrum.startNewSubPath (px, sy); reduction.startNewSubPath (px, ry); curve.startNewSubPath (px, cy); }
         else        { spectrum.lineTo (px, sy); reduction.lineTo (px, ry); curve.lineTo (px, cy); }
@@ -369,46 +450,50 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (accent().withAlpha (0.2f)); g.strokePath (curve, juce::PathStrokeType (8.0f));
     g.setColour (accent()); g.strokePath (curve, juce::PathStrokeType (2.5f));
 
-    const float tx = xFor (p.value ("target"));
-    const float dashes[] = { 4.0f, 3.0f };
-    g.setColour (juce::Colour (bandColour[5]));
-    g.drawDashedLine ({ tx, graph.getY(), tx, graph.getBottom() }, dashes, 2);
-    box ({ tx - 27, 78, 54, 17 }, 0xff3a1220, bandColour[5]);
-    write (hz (p.value ("target")) + "Hz", (int) tx - 27, 78, 54, 17, juce::Colours::white, 10, true, juce::Justification::centred);
-
     for (int i = 0; i < kBands; ++i)
     {
         const auto c = node (i);
         g.setColour (juce::Colour (bandColour[i]).withAlpha (p.value ("on" + juce::String (i)) > 0.5f ? 1.0f : 0.3f));
         g.fillEllipse (c.x - 11, c.y - 11, 22, 22);
+        if (p.value ("sd" + juce::String (i)) > 0.0f) // anel: banda com supressor ativo
+        {
+            g.setColour (juce::Colour (bandColour[5]));
+            g.drawEllipse (c.x - 15, c.y - 15, 30, 30, 1.5f);
+            g.setColour (juce::Colour (bandColour[i]));
+        }
         if (i == selected) { g.setColour (juce::Colours::white); g.drawEllipse (c.x - 11, c.y - 11, 22, 22, 1.5f); }
         write (juce::String (i + 1), (int) c.x - 11, (int) c.y - 11, 22, 22, juce::Colours::black, 11, true, juce::Justification::centred);
     }
 
     // Quadros
     box ({ 16, 289, 990, 52 }, 0xff130f24, 0xff3b2a66);
-    box ({ 16, 352, 489, 214 }, 0xff10141d, 0xff252b38);
+    box ({ 16, 352, 489, 214 }, pal.panel, pal.line);
     box ({ 517, 352, 238, 214 }, 0xff160d13, 0xff4a1d2b);
     box ({ 767, 352, 239, 214 }, 0xff15110d, 0xff4a3319);
     write ("ANALISADOR IA", 32, 302, 118, 24, juce::Colour (0xffc4a5fd), 13, true);
     write (U ("EQ PARAMÉTRICO 6 BANDAS"), 30, 364, 240, 20, juce::Colour (bandColour[1]), 13, true);
     write ("FONE:", 310, 364, 40, 20, dim, 10, true);
-    write ("SUPRESSOR", 532, 364, 130, 20, juce::Colour (bandColour[5]), 13, true);
+    write ("SUPRESSOR POR BANDA", 526, 364, 184, 20, juce::Colour (bandColour[5]), 12, true);
     write (U ("SATURAÇÃO"), 782, 364, 130, 20, juce::Colour (bandColour[4]), 13, true);
-    g.setColour (juce::Colour (0xff222734)); g.drawHorizontalLine (465, 28, 493);
+    g.setColour (juce::Colour (pal.line)); g.drawHorizontalLine (389, 28, 493);
 
     float gr = 0.0f;
     for (auto& r : p.reductionDb) gr = juce::jmax (gr, r.load());
-    box ({ 530, 396, 212, 24 }, 0xff1b0c11, 0xff4a1d2b);
-    write ("GR:", 538, 396, 30, 24, juce::Colour (bandColour[5]), 10, true);
-    g.setColour (juce::Colour (0xff2b2630)); g.fillRect (578, 405, 90, 6);
-    g.setColour (juce::Colour (bandColour[5])); g.fillRect (578, 405, juce::roundToInt (juce::jmin (gr, 24.0f) / 24.0f * 90), 6);
-    write ("-" + juce::String (gr, 1) + " dB", 676, 396, 60, 24, juce::Colours::white, 10, true, juce::Justification::centredRight);
+    box ({ 530, 388, 212, 20 }, 0xff1b0c11, 0xff4a1d2b);
+    write ("GR:", 538, 388, 30, 20, juce::Colour (bandColour[5]), 10, true);
+    g.setColour (juce::Colour (0xff2b2630)); g.fillRect (578, 395, 90, 6);
+    g.setColour (juce::Colour (bandColour[5])); g.fillRect (578, 395, juce::roundToInt (juce::jmin (gr, 24.0f) / 24.0f * 90), 6);
+    write ("-" + juce::String (gr, 1) + " dB", 676, 388, 60, 20, juce::Colours::white, 10, true, juce::Justification::centredRight);
 
     for (auto* k : knobs)
     {
-        write (k->label, k->centre.x - 36, k->centre.y + 23, 72, 12, dim, 10, true, juce::Justification::centred);
-        write (text (k->id), k->centre.x - 36, k->centre.y + 35, 72, 12, juce::Colours::white, 10, true, juce::Justification::centred);
+        if (k->inner) // terceira linha de texto, abaixo do ganho
+        {
+            write ("BW " + text (k->id), k->centre.x - 36, k->centre.y + 53, 72, 12, dim, 10, true, juce::Justification::centred);
+            continue;
+        }
+        write (k->label, k->centre.x - 36, k->centre.y + k->below, 72, 12, dim, 10, true, juce::Justification::centred);
+        write (text (k->id), k->centre.x - 36, k->centre.y + k->below + 11, 72, 12, juce::Colours::white, 10, true, juce::Justification::centred);
     }
 
     const int s = p.state;
@@ -420,19 +505,17 @@ void Panel::paint (juce::Graphics& g)
     g.setColour (juce::Colour (0xff241c3d)); g.fillRect (28, 332, 966, 4);
     g.setColour (juce::Colour (bandColour[2])); g.fillRect (28, 332, juce::roundToInt (966 * done), 4);
 
-    g.setColour (juce::Colour (0xff222734)); g.drawHorizontalLine (576, 16, 1006);
+    g.setColour (juce::Colour (pal.line)); g.drawHorizontalLine (576, 16, 1006);
     write (U ("DAVI EQ e Supressor • 64 bits"), 16, 587, 210, 20, dim, 11, false);
     write ("Tamanho:", 840, 586, 62, 22, dim, 11, false);
 }
 
 void Panel::timerCallback()
 {
-    const bool ok = p.licensed;
-    email.setButtonText (ok ? "ATIVADO" : "ATIVAR EMAIL");
-    demo.setButtonText (ok ? "Plugin ativado" : U ("Modo Demonstração (Ativar)"));
-    satOn.setButtonText (satOn.getToggleState() ? "ON" : "OFF");
-    supOn.setButtonText (supOn.getToggleState() ? "ON" : "OFF");
-    power.setButtonText (power.getToggleState() ? "ON" : "OFF");
+    if (! isShowing()) return; // janela escondida: nao redesenha
+    for (auto* k : knobs)
+        if (k->id.startsWithChar ('q') && ! k->slider.isMouseButtonDown())
+            k->slider.setValue (qToOctaves (p.value (k->id)), juce::dontSendNotification);
     const int s = p.state;
     start.setButtonText (s == Running || s == Requested ? "Cancelar" : U ("Iniciar Análise IA"));
     apply.setButtonText (U ("Aplicar Correção"));

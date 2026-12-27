@@ -31,6 +31,18 @@ public:
     void setStateInformation (const void*, int) override;
 
     static std::array<float, 6> makeBand (int type, double sr, float f, float q, float gainDb);
+    // Cortes (HPF/LPF): 1, 2 ou 4 biquads em cascata = 12, 24 ou 48 dB/oitava.
+    int stagesFor (int band, int type) const
+    {
+        if (type < 3 || (band != 0 && band != kBands - 1)) return 1;
+        return 1 << (int) value (band == 0 ? "hpslope" : "lpslope");
+    }
+    // Q de Butterworth por estagio; o Q do usuario ajusta a ressonancia do ultimo.
+    static float stageQ (int count, int k, float userQ)
+    {
+        const float base = 0.5f / std::cos ((float) (2 * k + 1) * juce::MathConstants<float>::pi / (float) (4 * count));
+        return k == count - 1 ? base * userQ / 0.7071f : base;
+    }
     float value (const juce::String& id) const { return apvts.getRawParameterValue (id)->load(); }
     void setValue (const juce::String& id, float v);
 
@@ -51,6 +63,16 @@ public:
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
+    using Raw = std::atomic<float>*;
+    struct BandParams { Raw on, type, f, g, q, sd; } bandPrm[kBands] {};
+    struct GlobalParams { Raw hpslope, lpslope, power, supon, saton, autoOn, delta, out, drive, smix, stype, mode, sharp, sel, atk, rel; } prm {};
+    float lastEq[kBands][5] {};
+    juce::dsp::IIR::Filter<float> extra[2][2][3]; // canal, HPF/LPF, estagios 2 a 4
+    int stageCount[kBands] {};
+    std::array<float, kBins> depthMap {}, gains {};
+    float mapKey[kBands][5] {};
+    double lastRate = 0.0;
+    int satHold = 0; // amostras restantes de saturacao apos desligar (evita estalo)
     void processFrame (int channels);
     void saturate (juce::AudioBuffer<float>&, int channels, bool bypass);
     void updateEq();

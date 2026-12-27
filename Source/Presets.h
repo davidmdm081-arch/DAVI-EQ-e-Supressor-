@@ -25,3 +25,19 @@ inline const Preset kPresets[] = {
  { "Master suave",      25,  90, 1,  350,-1, 2500, 0, 4500,-0.5f, 1,   0.15f, 1 },
 };
 inline constexpr int kNumPresets = (int) (sizeof (kPresets) / sizeof (kPresets[0]));
+
+// Presets de saturacao: tipo (0 fita, 1 valvula, 2 clip), drive em dB e mix.
+struct SatPreset { const char* nome; int tipo; float drive, mix; };
+inline const SatPreset kSatPresets[] = {
+ { "Voz quente",          1,  6, 0.60f },
+ { "Voz na frente (rap)", 1, 10, 0.50f },
+ { "Fita suave (master)", 0,  3, 1.00f },
+ { "Cola de bateria",     0,  9, 0.70f },
+ { "Bumbo e caixa",       2,  7, 0.50f },
+ { "Baixo encorpado",     1, 12, 0.60f },
+ { "Violão com brilho",   0,  5, 0.40f },
+ { "Guitarra crunch",     1, 18, 0.80f },
+ { "Lo-fi",               2, 20, 1.00f },
+ { "Paralela agressiva",  2, 24, 0.30f },
+};
+inline constexpr int kNumSatPresets = (int) (sizeof (kSatPresets) / sizeof (kSatPresets[0]));

@@ -33,6 +33,8 @@ private:
         juce::Slider slider;
         juce::String id, label;
         juce::Point<int> centre;
+        int size = 46, below = 23; // diametro e posicao do texto
+        bool inner = false;        // miolo de um botao duplo
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> link;
     };
     void timerCallback() override;
@@ -48,14 +50,19 @@ private:
     PrismaProcessor& p;
     DarkLook look;
     const juce::Rectangle<float> graph { 16, 71, 990, 208 };
-    int selected = 1, dragging = -1;
+    int selected = 2, dragging = -1;
     juce::OwnedArray<Knob> knobs;
     juce::ComboBox preset, profile, mode, satType, size;
     std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>> comboLinks;
     std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>> buttonLinks;
     juce::TextButton email, delta { "DELTA" }, autoGain { "AUTO" }, power { "ON" }, supOn { "ON" }, supSolo { "Solo" },
                      satOn { "ON" }, start, apply, demo;
-    juce::TextButton durations[3], fone[6], dots[3];
+    juce::TextButton durations[3], fone[6];
+    juce::ComboBox satPreset;
+    juce::ComboBox palette, hpSlope, lpSlope;
+    void applyPalette (int);
+    juce::dsp::IIR::Coefficients<float> coeffs[kBands][4];
+    juce::Path spectrum, reduction, curve;
     int chosenSeconds = 30;
 
     Card activation;
