@@ -191,6 +191,7 @@ Panel::Panel (PrismaProcessor& proc, std::function<void (float)> onScale) : p (p
     style (supSolo, bandColour[5], "delta");
     style (autoGain, 0xff38bdf8, "auto");
     style (power, 0xff10b981, "power");
+    power.setColour (juce::TextButton::textColourOffId, juce::Colour (0xfff59e0b));
     style (supOn, bandColour[5], "supon");
     style (satOn, bandColour[4], "saton");
     style (email, bandColour[4]);
@@ -516,6 +517,12 @@ void Panel::timerCallback()
     for (auto* k : knobs)
         if (k->id.startsWithChar ('q') && ! k->slider.isMouseButtonDown())
             k->slider.setValue (qToOctaves (p.value (k->id)), juce::dontSendNotification);
+    const bool ok = p.licensed;
+    email.setButtonText (ok ? "ATIVADO" : "ATIVAR EMAIL");
+    demo.setButtonText (ok ? "Plugin ativado" : U ("Modo Demonstração (Ativar)"));
+    satOn.setButtonText (satOn.getToggleState() ? "ON" : "OFF");
+    supOn.setButtonText (supOn.getToggleState() ? "ON" : "OFF");
+    power.setButtonText (power.getToggleState() ? "ON" : "BYPASS"); // BYPASS = audio sem efeito
     const int s = p.state;
     start.setButtonText (s == Running || s == Requested ? "Cancelar" : U ("Iniciar Análise IA"));
     apply.setButtonText (U ("Aplicar Correção"));
